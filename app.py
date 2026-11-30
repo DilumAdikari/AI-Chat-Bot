@@ -1,5 +1,6 @@
 import json
 import os
+import urllib.parse
 import requests
 import streamlit as st
 from dotenv import load_dotenv
@@ -12,6 +13,7 @@ load_dotenv()
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 history_mgr = ChatHistoryManager("chat_history.db")
@@ -102,6 +104,7 @@ if AVAILABLE_OLLAMA_MODELS:
     engine_options.append("Local Ollama")
 if AVAILABLE_GEMINI_MODELS:
     engine_options.append("Gemini Cloud")
+engine_options.append("Image Generation")
 
 
 # --- Sidebar: Mode, New Chat & History ---
@@ -255,6 +258,38 @@ def stream_gemini_with_fallback(history: list[dict], preferred_model: str, sys_p
     return None
 
 
+def generate_cloud_image_no_gpu(prompt: str) -> tuple[bytes | None, str | None]:
+    clean_prompt = prompt.strip()
+    if not clean_prompt:
+        return None, "Please enter an image prompt."
+
+    if HF_TOKEN:
+        hf_url = "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell"
+        headers = {"Authorization": f"Bearer {HF_TOKEN}"}
+        try:
+            resp = requests.post(
+                hf_url,
+                headers=headers,
+                json={"inputs": clean_prompt},
+                timeout=90,
+            )
+            if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("image/"):
+                return resp.content, "Hugging Face (FLUX.1-schnell)"
+        except Exception:
+            pass
+
+    encoded_prompt = urllib.parse.quote(clean_prompt)
+    url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=1024&height=1024&nologo=true"
+    try:
+        resp = requests.get(url, timeout=90)
+        resp.raise_for_status()
+        if resp.headers.get("content-type", "").startswith("image/"):
+            return resp.content, "Pollinations Cloud (No GPU)"
+        return None, "Unexpected response format from image service."
+    except Exception as e:
+        return None, f"Cloud image generation failed: {e}"
+
+
 def stream_unified_response(history: list[dict], engine: str, selected_mode: str):
     sys_prompt = build_system_instruction(selected_mode)
     preferred_ollama = AVAILABLE_OLLAMA_MODELS[0] if AVAILABLE_OLLAMA_MODELS else ""
@@ -285,7 +320,7 @@ def stream_unified_response(history: list[dict], engine: str, selected_mode: str
         try:
             ok = yield from stream_ollama(history, sys_prompt, preferred_ollama)
             if ok:
-                yield f"\n\n*(Gemini busy — answered using Local Ollama `{fallback_ollama}`)*"
+                yield f"\n\n*(Gemini busy — answered using Local Ollama `{preferred_ollama}`)*"
                 return
         except Exception:
             pass
@@ -296,7 +331,10 @@ def stream_unified_response(history: list[dict], engine: str, selected_mode: str
 # --- Render Chat Messages ---
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
+        if msg.get("image"):
+            st.image(msg["image"], caption=msg.get("caption", ""))
+        if msg.get("content"):
+            st.markdown(msg["content"])
 
 st.markdown("<div style='height: 110px;'></div>", unsafe_allow_html=True)
 
@@ -332,7 +370,7 @@ st.markdown(
         position: fixed;
         bottom: 24px;
         right: calc((100% - 17rem - min(820px, 100% - 20rem)) / 2 + 3.4rem);
-        width: 148px;
+        width: 155px;
         z-index: 999;
     }
     .st-key-inline_engine_pill [data-testid="stSelectbox"] > div > div {
@@ -355,7 +393,7 @@ st.markdown(
     @media (max-width: 900px) {
         .st-key-inline_engine_pill {
             right: 4.2rem;
-            width: 132px;
+            width: 138px;
         }
     }
     </style>
@@ -380,10 +418,30 @@ if prompt := st.chat_input("Ask anything or paste code/errors..."):
         st.markdown(prompt)
 
     with st.chat_message("assistant"):
-        reply_text = st.write_stream(
-            stream_unified_response(st.session_state.messages, selected_engine, mode)
-        )
+        if selected_engine == "Image Generation":
+            with st.spinner("Generating image..."):
+                img_bytes, source_or_err = generate_cloud_image_no_gpu(prompt)
+            if img_bytes:
+                caption = f"Generated via {source_or_err}"
+                st.image(img_bytes, caption=caption)
+                reply_text = f"*(Generated via {source_or_err})*"
+                st.session_state.messages.append(
+                    {
+                        "role": "assistant",
+                        "content": reply_text,
+                        "image": img_bytes,
+                        "caption": caption,
+                    }
+                )
+            else:
+                reply_text = f"Image generation error: `{source_or_err}`"
+                st.markdown(reply_text)
+                st.session_state.messages.append({"role": "assistant", "content": reply_text})
+        else:
+            reply_text = st.write_stream(
+                stream_unified_response(st.session_state.messages, selected_engine, mode)
+            )
+            st.session_state.messages.append({"role": "assistant", "content": reply_text})
 
-    st.session_state.messages.append({"role": "assistant", "content": reply_text})
     persist_current_chat()
     st.rerun()
